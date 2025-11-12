@@ -1,0 +1,284 @@
+.env
+*.pyc
+__pycache__/
+venv/
+.env.local
+.DS_Store
+*.sqlite
+python-dotenv
+sendgrid>=6.0.0
+flask
+requests
+python-dotenv
+sendgrid>=6.0.0
+flask
+requests
+# Choose one provider. For SendGrid set SENDGRID_API_KEY, otherwise set SMTP details.
+# Either SENDGRID_API_KEY or SMTP_HOST must be filled.
+
+# SendGrid:
+SENDGRID_API_KEY=
+
+# SMTP:
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_USERNAME=
+SMTP_PASSWORD=
+SMTP_USE_SSL=false
+
+FROM_EMAIL=you@example.com
+FROM_NAME=Your Name
+UNSUBSCRIBE_BASE_URL=http://localhost:5000/unsubscribe
+RATE_LIMIT_PER_MINUTE=60
+email,subscribed,token
+alice@example.com,yes,abc123
+bob@example.com,yes,def456
+Hello,
+
+This is an example opt-in message.
+
+If you do not want to receive these emails, unsubscribe:
+{{unsubscribe_link}}
+
+Regards,
+Your Team
+<!doctype html>
+<html>
+  <body>
+    <p>Hello,</p>
+    <p>This is an example opt-in message.</p>
+    <p>If you do not want to receive these emails, click <a href="{{unsubscribe_link}}">unsubscribe</a>.</p>
+    <p>Regards,<br/>Your Team</p>
+  </body>
+</html>
+#!/usr/bin/env python3
+"""
+Send emails to an opt-in list. Respect rate limits and include unsubscribe link.
+Only send to subscribers with 'subscribed' == 'yes'.
+"""
+
+import csv
+import os
+import time
+import logging
+from urllib.parse import urlencode
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Config
+SENDGRID_API_KEY = os.getenv("SENDGRID_API_KEY", "").strip() or None
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip() or None
+SMTP_PORT = int(os.getenv("SMTP_PORT") or 587)
+SMTP_USERNAME = os.getenv("SMTP_USERNAME", "").strip() or None
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "").strip() or None
+SMTP_USE_SSL = os.getenv("SMTP_USE_SSL", "false").lower() in ("1", "true", "yes")
+FROM_EMAIL = os.getenv("FROM_EMAIL", "").strip()
+FROM_NAME = os.getenv("FROM_NAME", "").strip() or "Sender"
+UNSUBSCRIBE_BASE_URL = os.getenv("UNSUBSCRIBE_BASE_URL", "").strip() or ""
+RATE_LIMIT_PER_MINUTE = int(os.getenv("RATE_LIMIT_PER_MINUTE") or 60)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+# Templates
+BASE_DIR = Path(__file__).parent
+TEXT_TPL_PATH = BASE_DIR / "templates" / "email.txt"
+HTML_TPL_PATH = BASE_DIR / "templates" / "email.html"
+
+if not TEXT_TPL_PATH.exists() or not HTML_TPL_PATH.exists():
+    logging.error("Templates not found under templates/ directory.")
+    raise SystemExit(1)
+
+with open(TEXT_TPL_PATH, "r", encoding="utf-8") as f:
+    TEXT_TEMPLATE = f.read()
+with open(HTML_TPL_PATH, "r", encoding="utf-8") as f:
+    HTML_TEMPLATE = f.read()
+
+
+def build_unsubscribe_link(token: str) -> str:
+    if not UNSUBSCRIBE_BASE_URL or not token:
+        return ""
+    qs = urlencode({"token": token})
+    return f"{UNSUBSCRIBE_BASE_URL}?{qs}"
+
+
+def get_subscribers(path="subscribers.csv"):
+    subs = []
+    pathobj = Path(path)
+    if not pathobj.exists():
+        logging.error("subscribers.csv not found.")
+        return subs
+    with open(pathobj, newline="", encoding="utf-8") as csvfile:
+        reader = csv.DictReader(csvfile)
+        # normalize header names (lowercase)
+        for r in reader:
+            if not r:
+                continue
+            subs_flag = (r.get("subscribed") or r.get("Subscribed") or "").strip().lower()
+            if subs_flag == "yes":
+                subs.append({
+                    "email": (r.get("email") or "").strip(),
+                    "token": (r.get("token") or "").strip()
+                })
+    return subs
+
+
+def send_via_sendgrid(to_email, subject, text_body, html_body):
+    try:
+        from sendgrid import SendGridAPIClient
+        from sendgrid.helpers.mail import Mail
+    except Exception as e:
+        raise RuntimeError("SendGrid library not installed or import failed") from e
+
+    message = Mail(
+        from_email=f"{FROM_NAME} <{FROM_EMAIL}>",
+        to_emails=to_email,
+        subject=subject,
+        plain_text_content=text_body,
+        html_content=html_body,
+    )
+    client = SendGridAPIClient(SENDGRID_API_KEY)
+    response = client.send(message)
+    return response.status_code, getattr(response, "body", None)
+
+
+def send_via_smtp(to_email, subject, text_body, html_body):
+    import smtplib
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = f"{FROM_NAME} <{FROM_EMAIL}>"
+    msg["To"] = to_email
+
+    part1 = MIMEText(text_body, "plain", _charset="utf-8")
+    part2 = MIMEText(html_body, "html", _charset="utf-8")
+    msg.attach(part1)
+    msg.attach(part2)
+
+    if SMTP_USE_SSL:
+        server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30)
+    else:
+        server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30)
+
+    try:
+        server.ehlo()
+        if not SMTP_USE_SSL:
+            server.starttls()
+            server.ehlo()
+        if SMTP_USERNAME and SMTP_PASSWORD:
+            server.login(SMTP_USERNAME, SMTP_PASSWORD)
+        server.sendmail(FROM_EMAIL, [to_email], msg.as_string())
+    finally:
+        server.quit()
+
+
+def main():
+    if not FROM_EMAIL:
+        logging.error("FROM_EMAIL is not set in environment.")
+        return
+
+    if not SENDGRID_API_KEY and not SMTP_HOST:
+        logging.error("No sending backend configured. Set SENDGRID_API_KEY or SMTP_HOST.")
+        return
+
+    subscribers = get_subscribers()
+    total = len(subscribers)
+    logging.info(f"Found {total} subscribed recipients.")
+    if total == 0:
+        logging.info("No recipients. Exiting.")
+        return
+
+    subject = "Example Opt-in Email"
+    sent = 0
+    interval = 60.0 / max(RATE_LIMIT_PER_MINUTE, 1)  # seconds between messages
+    last_send = time.perf_counter() - interval
+
+    for idx, sub in enumerate(subscribers, start=1):
+        email = sub["email"]
+        token = sub.get("token", "") or ""
+        if not email:
+            logging.warning(f"Skipping subscriber with missing email: {sub}")
+            continue
+
+        unsubscribe_link = build_unsubscribe_link(token)
+        text_body = TEXT_TEMPLATE.replace("{{unsubscribe_link}}", unsubscribe_link)
+        html_body = HTML_TEMPLATE.replace("{{unsubscribe_link}}", unsubscribe_link)
+
+        # Rate limiting: ensure at least `interval` seconds between sends
+        now = time.perf_counter()
+        elapsed = now - last_send
+        if elapsed < interval:
+            sleep_for = interval - elapsed
+            time.sleep(sleep_for)
+
+        try:
+            if SENDGRID_API_KEY:
+                status, body = send_via_sendgrid(email, subject, text_body, html_body)
+                logging.info(f"{idx}/{total} Sent via SendGrid to {email} (status {status})")
+            else:
+                send_via_smtp(email, subject, text_body, html_body)
+                logging.info(f"{idx}/{total} Sent via SMTP to {email}")
+            sent += 1
+        except Exception as e:
+            logging.error(f"Failed to send to {email}: {e}")
+        last_send = time.perf_counter()
+
+    logging.info(f"Finished. Sent {sent}/{total} messages.")
+
+
+if __name__ == "__main__":
+    main()
+#!/usr/bin/env python3
+from flask import Flask, request, jsonify
+import csv
+from pathlib import Path
+
+app = Flask(__name__)
+SUBSCRIBERS_CSV = Path("subscribers.csv")
+
+
+def set_unsubscribed(token: str) -> bool:
+    if not SUBSCRIBERS_CSV.exists():
+        return False
+
+    rows = []
+    updated = False
+    with SUBSCRIBERS_CSV.open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames or ["email", "subscribed", "token"]
+        for r in reader:
+            if r.get("token") == token:
+                if r.get("subscribed", "").strip().lower() != "no":
+                    r["subscribed"] = "no"
+                    updated = True
+            rows.append(r)
+
+    # If CSV existed but no rows were read (empty), treat as not found
+    if not rows:
+        return False
+
+    if updated:
+        # Write back using the same columns (add any missing columns)
+        with SUBSCRIBERS_CSV.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+            writer.writeheader()
+            writer.writerows(rows)
+    return updated
+
+
+@app.route("/unsubscribe", methods=["GET"])
+def unsubscribe():
+    token = request.args.get("token")
+    if not token:
+        return "Missing token", 400
+    if set_unsubscribed(token):
+        return "You have been unsubscribed.", 200
+    return "Token not found or already unsubscribed.", 404
+
+
+if __name__ == "__main__":
+    app.run(port=5000, debug=True)
